@@ -1,25 +1,15 @@
-import { useState, useMemo, useEffect, useRef, useCallback } from "react";
+import { memo, useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { PREVIEW_PRESETS } from "../data";
 
-// Rounded-rect path in a shared 300×620 coordinate space (matches the
-// .device-frame aspect-ratio, so the SVG shell scales without distortion).
 function roundedRectPath(x, y, w, h, r) {
   return `M${x + r},${y} H${x + w - r} A${r},${r} 0 0 1 ${x + w},${y + r} V${y + h - r} A${r},${r} 0 0 1 ${x + w - r},${y + h} H${x + r} A${r},${r} 0 0 1 ${x},${y + h - r} V${y + r} A${r},${r} 0 0 1 ${x + r},${y} Z`;
 }
 
-const SHELL_OUTER = { x: 2, y: 2, w: 296, h: 616, r: 50 };
-const SHELL_RING = 8;
-const SHELL_INNER = {
-  x: SHELL_OUTER.x + SHELL_RING,
-  y: SHELL_OUTER.y + SHELL_RING,
-  w: SHELL_OUTER.w - SHELL_RING * 2,
-  h: SHELL_OUTER.h - SHELL_RING * 2,
-  r: SHELL_OUTER.r - SHELL_RING,
-};
-const SHELL_OUTER_PATH = roundedRectPath(SHELL_OUTER.x, SHELL_OUTER.y, SHELL_OUTER.w, SHELL_OUTER.h, SHELL_OUTER.r);
-// Bezel ring = outer rounded rect minus inner cutout, combined via evenodd —
-// the cutout is where the HTML screen overlay sits, so the two stay concentric.
-const SHELL_RING_PATH = `${SHELL_OUTER_PATH} ${roundedRectPath(SHELL_INNER.x, SHELL_INNER.y, SHELL_INNER.w, SHELL_INNER.h, SHELL_INNER.r)}`;
+const SHELL_INSET = 2;
+const RIM = 3; // metal edge
+const SHELL_RING = 10; // metal edge + black bezel
+const SCREEN_INSET = SHELL_INSET + SHELL_RING;
+const PHONE_HEIGHT = 740;
 
 function buildQrCells() {
   const size = 21;
@@ -33,19 +23,50 @@ function buildQrCells() {
   return cells;
 }
 
-export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
+function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
   const [activeTab, setActiveTab] = useState("preview");
   const [preset, setPreset] = useState("pro");
+  const [closed, setClosed] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [frameKey, setFrameKey] = useState(0);
+  const [stage, setStage] = useState({ w: Infinity, h: Infinity });
   const qrCells = useMemo(buildQrCells, []);
 
-  // Remount iframe whenever srcdoc changes
-  useEffect(() => {
-    if (!srcdoc) return;
-    setLoading(true);
-    setFrameKey((k) => k + 1);
-  }, [srcdoc]);
+  const device = PREVIEW_PRESETS.find((p) => p.id === preset);
+  const isClosed = closed && Boolean(device.cover);
+  const { w, h } = isClosed ? device.cover : device;
+  const { r } = device;
+  const fold = isClosed ? undefined : device.fold;
+  const isIphone = preset === "mini" || preset === "pro";
+  // Fitted against at least a full phone's height so Mini still looks smaller than Pro
+  const scale = Math.min(1, stage.w / w, stage.h / Math.max(h, PHONE_HEIGHT));
+  const outerPath = roundedRectPath(SHELL_INSET, SHELL_INSET, w - SHELL_INSET * 2, h - SHELL_INSET * 2, r);
+  // Rings = outer rounded rect minus an inner cutout, combined via evenodd
+  const ring = (inset) =>
+    `${outerPath} ${roundedRectPath(inset, inset, w - inset * 2, h - inset * 2, r - inset + SHELL_INSET)}`;
+
+  // Replay the opening animation on device change. A React key would do it too,
+  // but would remount the iframe and reset the running app.
+  const frameRef = useRef(null);
+  useLayoutEffect(() => {
+    const el = frameRef.current;
+    if (!el) return;
+    delete el.dataset.opening;
+    void el.offsetWidth; // flush styles so the animation restarts
+    el.dataset.opening = "";
+  }, [preset, isClosed]);
+
+  // Callback ref, because the stage unmounts while the Expo tab is open
+  const stageRef = useCallback((el) => {
+    if (!el) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setStage({ w: entry.contentRect.width, h: entry.contentRect.height });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // The iframe is keyed by srcdoc, so each build loads in a fresh one
+  useEffect(() => { if (srcdoc) setLoading(true); }, [srcdoc]);
 
   const handleRefresh = useCallback(() => {
     onRun(); // triggers regeneration in App.jsx
@@ -86,6 +107,16 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
                     {p.label}
                   </button>
                 ))}
+                {device.cover && (
+                  <button
+                    type="button"
+                    className="preset-btn preset-fold-btn"
+                    onClick={() => setClosed(!closed)}
+                    title={closed ? "Open to the main screen" : "Close and run the app on the cover screen"}
+                  >
+                    {closed ? "Unfold" : "Close"}
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -98,36 +129,25 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
             </div>
 
             {/* Realistic phone frame — SVG titanium shell + HTML screen overlay */}
-            <div className={`device-frame device-${preset}`}>
+            <div className="device-stage" ref={stageRef}>
+            <div
+              ref={frameRef}
+              className={`device-frame device-${preset}${fold ? ` fold-${fold}` : ""}`}
+              style={{ width: w, height: h, "--scale": scale, "--r": `${r}px`, transform: `translate(-50%, -50%) scale(${scale})` }}
+            >
               <svg
                 className="device-shell-svg"
-                viewBox="0 0 300 620"
-                preserveAspectRatio="none"
+                viewBox={`0 0 ${w} ${h}`}
                 aria-hidden="true"
               >
                 <defs>
-                  {/* Light from above — bright rim at top, dark mid-body, faint bottom bounce */}
+                  {/* Brushed metal, lit from above */}
                   <linearGradient id="shellBody" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#7d7f85" />
-                    <stop offset="6%" stopColor="#48494e" />
-                    <stop offset="18%" stopColor="#232427" />
-                    <stop offset="40%" stopColor="#151516" />
-                    <stop offset="65%" stopColor="#1a1b1d" />
-                    <stop offset="88%" stopColor="#2e2f33" />
-                    <stop offset="100%" stopColor="#4c4d53" />
+                    <stop offset="0%" stopColor="#b4b6bc" />
+                    <stop offset="12%" stopColor="#74767c" />
+                    <stop offset="55%" stopColor="#55575d" />
+                    <stop offset="100%" stopColor="#8a8c92" />
                   </linearGradient>
-                  <linearGradient id="shellEdge" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#a6a8ae" />
-                    <stop offset="30%" stopColor="#3a3b3f" />
-                    <stop offset="70%" stopColor="#0e0e0f" />
-                    <stop offset="100%" stopColor="#38393d" />
-                  </linearGradient>
-                  {/* Soft highlight following the ring — screen-blended so it reads
-                      as a light catch rather than a flat wash */}
-                  <radialGradient id="shellSpecular" cx="32%" cy="4%" r="55%">
-                    <stop offset="0%" stopColor="rgba(255,255,255,0.28)" />
-                    <stop offset="100%" stopColor="rgba(255,255,255,0)" />
-                  </radialGradient>
                   <linearGradient id="btnFill" x1="0" y1="0" x2="1" y2="0">
                     <stop offset="0%" stopColor="#0a0a0b" />
                     <stop offset="50%" stopColor="#4a4c51" />
@@ -135,31 +155,56 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
                   </linearGradient>
                 </defs>
 
-                {/* Bezel ring — outer shell minus the screen cutout, kept perfectly
-                    concentric with the HTML screen overlay via shared geometry */}
-                <path d={SHELL_RING_PATH} fillRule="evenodd" fill="url(#shellBody)" />
-                <path d={SHELL_RING_PATH} fillRule="evenodd" fill="url(#shellSpecular)" style={{ mixBlendMode: "screen" }} />
-                <path d={SHELL_OUTER_PATH} fill="none" stroke="url(#shellEdge)" strokeWidth="1.5" />
+                {/* Black bezel with a thin metal rim, concentric with the HTML screen */}
+                <path d={ring(SCREEN_INSET)} fillRule="evenodd" fill="#050506" />
+                <path d={ring(SHELL_INSET + RIM)} fillRule="evenodd" fill="url(#shellBody)" />
 
-                {/* Antenna cutlines, confined to the ring so they don't cross the screen */}
-                <rect x={SHELL_OUTER.x} y="358" width={SHELL_RING} height="1" fill="rgba(0,0,0,0.5)" />
-                <rect x={SHELL_OUTER.x + SHELL_OUTER.w - SHELL_RING} y="358" width={SHELL_RING} height="1" fill="rgba(0,0,0,0.5)" />
+                {fold === "x" &&
+                  // Hinge seams where the two halves meet
+                  [SHELL_INSET, h - SHELL_INSET - RIM].map((y) => (
+                    <g key={y}>
+                      <rect x={w / 2 - 9} y={y} width="18" height={RIM} fill="#0b0b0c" />
+                      <rect x={w / 2 - 7} y={y} width="6" height={RIM} fill="#5b5d63" />
+                      <rect x={w / 2 + 1} y={y} width="6" height={RIM} fill="#5b5d63" />
+                    </g>
+                  ))}
+                {fold === "y" &&
+                  [SHELL_INSET, w - SHELL_INSET - RIM].map((x) => (
+                    <g key={x}>
+                      <rect x={x} y={h / 2 - 9} width={RIM} height="18" fill="#0b0b0c" />
+                      <rect x={x} y={h / 2 - 7} width={RIM} height="6" fill="#5b5d63" />
+                      <rect x={x} y={h / 2 + 1} width={RIM} height="6" fill="#5b5d63" />
+                    </g>
+                  ))}
+                {!fold && (
+                  <>
+                    {/* Antenna cutlines, confined to the metal rim */}
+                    <rect x={SHELL_INSET} y={h * 0.58} width={RIM} height="1" fill="rgba(0,0,0,0.5)" />
+                    <rect x={w - SHELL_INSET - RIM} y={h * 0.58} width={RIM} height="1" fill="rgba(0,0,0,0.5)" />
+                  </>
+                )}
 
-                {/* Side buttons — protrude slightly past the body edge */}
-                <rect x="-3" y="128" width="4" height="48" rx="1.5" fill="url(#btnFill)" />
-                <rect x="-3" y="192" width="4" height="48" rx="1.5" fill="url(#btnFill)" />
-                <rect x="299" y="150" width="4" height="68" rx="1.5" fill="url(#btnFill)" />
+                {/* Buttons: iPhones have volume on the left, the rest on the right */}
+                {isIphone ? (
+                  <>
+                    <rect x="-3" y="128" width="4" height="48" rx="1.5" fill="url(#btnFill)" />
+                    <rect x="-3" y="192" width="4" height="48" rx="1.5" fill="url(#btnFill)" />
+                  </>
+                ) : (
+                  <rect x={w - 1} y="232" width="4" height="56" rx="1.5" fill="url(#btnFill)" />
+                )}
+                <rect x={w - 1} y="150" width="4" height="68" rx="1.5" fill="url(#btnFill)" />
               </svg>
 
               {/* Screen overlay — status bar / island share the screen's own
                   background instead of a separate bezel-colored strip */}
-              <div className="device-screen">
+              <div className="device-screen" style={{ inset: SCREEN_INSET, borderRadius: r - SHELL_RING }}>
                 <div className="device-status-scrim" />
                 <div className="device-status-bar">
                   <span className="device-time">9:41</span>
                   <div className="device-status-icons">
                     {/* Signal bars — 4 solid ascending bars, bottom-aligned */}
-                    <svg width="16" height="12" viewBox="0 0 16 12" fill="none">
+                    <svg width="15" height="11" viewBox="0 0 16 12" fill="none">
                       <rect x="0" y="5" width="3" height="7" rx="0.6" fill="currentColor"/>
                       <rect x="4.5" y="3" width="3" height="9" rx="0.6" fill="currentColor"/>
                       <rect x="9" y="1" width="3" height="11" rx="0.6" fill="currentColor"/>
@@ -194,7 +239,7 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
                 )}
                 {srcdoc && (
                   <iframe
-                    key={frameKey}
+                    key={srcdoc}
                     srcDoc={srcdoc}
                     title="Live Preview"
                     sandbox="allow-scripts"
@@ -203,8 +248,18 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
                   />
                 )}
 
+                {fold && <div className="device-crease" />}
                 <div className="device-home-bar" />
               </div>
+
+              {/* Half that swings open; only visible during the CSS animation */}
+              {fold && (
+                <div className="fold-flap" aria-hidden="true">
+                  <div className="fold-flap-inner" />
+                  <div className="fold-flap-cover">9:41</div>
+                </div>
+              )}
+            </div>
             </div>
           </>
         )}
@@ -264,3 +319,6 @@ export default function IdePreviewPane({ fileData: file, srcdoc, onRun }) {
     </aside>
   );
 }
+
+// Skips re-rendering when only the logs change
+export default memo(IdePreviewPane);

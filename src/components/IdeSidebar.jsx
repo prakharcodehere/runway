@@ -1,6 +1,6 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { memo, useState, useRef, useEffect, useCallback } from "react";
 
-export default function IdeSidebar({
+function IdeSidebar({
   files, activeFile, onFileSelect, onNewFile,
   detectedPackages = [], extraPackages = [],
   onAddPackage, onRemovePackage,
@@ -324,3 +324,5 @@ function TreeItem({ file, indent, isActive, onSelect, onRename }) {
     </button>
   );
 }
+
+export default memo(IdeSidebar);

@@ -1,8 +1,29 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import IdeSidebar from "./IdeSidebar";
 import IdeEditor from "./IdeEditor";
 import IdePreviewPane from "./IdePreviewPane";
 import IdeBottom from "./IdeBottom";
+import StreakMenu from "./StreakMenu";
+import { isTestFile } from "../utils/livePreview";
+import { useResizable } from "../utils/useResizable";
+
+// max matches max-width in styles.css, which leaves the editor at least 20%
+const SIDEBAR = {
+  storageKey: "runway:sidebar-width",
+  edge: "right",
+  label: "Resize file list",
+  min: 150,
+  max: () => window.innerWidth * 0.25,
+  getPanel: (handle) => handle.previousElementSibling,
+};
+const PREVIEW = {
+  storageKey: "runway:preview-width",
+  edge: "left",
+  label: "Resize preview",
+  min: 320,
+  max: () => window.innerWidth * 0.55,
+  getPanel: (handle) => handle.nextElementSibling,
+};
 
 const IdeShell = memo(function IdeShell({
   files,
@@ -19,6 +40,7 @@ const IdeShell = memo(function IdeShell({
   onNewFile,
   onRun,
   onReset,
+  onBlank,
   onAction,
   onClearLogs,
   onSave,
@@ -30,8 +52,20 @@ const IdeShell = memo(function IdeShell({
   testResults,
   onOpenChallenges,
   onRunTests,
+  jest,
+  onAddTestFile,
   editorKey,
+  streak,
+  onSetReminders,
 }) {
+  const sidebar = useResizable(SIDEBAR);
+  const preview = useResizable(PREVIEW);
+  const widths = {
+    ...(sidebar.size && { "--sidebar-w": `${sidebar.size}px` }),
+    ...(preview.size && { "--preview-w": `${preview.size}px` }),
+  };
+  const packages = useMemo(() => [...detectedPackages, ...extraPackages], [detectedPackages, extraPackages]);
+
   return (
     <div className="ide-shell">
       <header className="ide-topbar">
@@ -88,8 +122,12 @@ const IdeShell = memo(function IdeShell({
           <span className="run-dot" />
           Run
         </button>
+        <StreakMenu streak={streak} onSetReminders={onSetReminders} onOpenChallenges={onOpenChallenges} />
         <button type="button" className="topbar-btn topbar-challenges-btn" onClick={onOpenChallenges}>
           {activeChallenge ? `✦ ${activeChallenge.title}` : "Challenges"}
+        </button>
+        <button type="button" className="topbar-btn" onClick={onBlank} title="Empty slate: just App.tsx with basic styles">
+          Blank
         </button>
         <button type="button" className="topbar-btn" onClick={() => onAction("share")}>
           Share
@@ -115,7 +153,7 @@ const IdeShell = memo(function IdeShell({
         </a>
       </header>
 
-      <div className="ide-body">
+      <div className="ide-body" style={widths}>
         <IdeSidebar
           files={files}
           activeFile={activeFile}
@@ -129,15 +167,18 @@ const IdeShell = memo(function IdeShell({
           onRenameProject={onRenameProject}
           onRenameFile={onRenameFile}
         />
+        <div className={`col-resize${sidebar.dragging ? " is-dragging" : ""}`} {...sidebar.handleProps} />
         <IdeEditor
           key={editorKey}
           files={files}
           activeFile={activeFile}
           fileContents={fileContents}
+          packages={packages}
           onFileSelect={onFileSelect}
           onFileChange={onFileChange}
           onSave={onSave}
         />
+        <div className={`col-resize for-preview${preview.dragging ? " is-dragging" : ""}`} {...preview.handleProps} />
         <IdePreviewPane
           fileData={activeFileData}
           srcdoc={srcdoc}
@@ -151,6 +192,9 @@ const IdeShell = memo(function IdeShell({
         activeChallenge={activeChallenge}
         testResults={testResults}
         onRunTests={onRunTests}
+        jest={jest}
+        hasTestFile={files.some((f) => isTestFile(f.name))}
+        onAddTestFile={onAddTestFile}
       />
 
       <div className="ide-statusbar">

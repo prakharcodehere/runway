@@ -1,11 +1,18 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
 import BootOverlay from "./components/BootOverlay";
 import IdeShell from "./components/IdeShell";
-import ShareModal from "./components/ShareModal";
-import ChallengeModal from "./components/ChallengeModal";
-import { FILES, BOOT_STEPS, LOG_TEMPLATES } from "./data";
+import { FILES, BLANK_FILES, LOG_TEMPLATES } from "./data";
 import { CHALLENGES, stripComments } from "./data/challenges";
-import { generateSrcdoc, detectPackages } from "./utils/livePreview";
+import { generateSrcdoc, detectPackages, isFromPreview, isTestFile, loadCompiler } from "./utils/livePreview";
+import { countResults, newTestFile, runJest, starterTest } from "./utils/jest";
+import { addCustomChallenge, loadCustomChallenges, removeCustomChallenge } from "./data/customChallenges";
+import { loadStreak, recordToday, remindIfDue, updateStreak } from "./utils/streak";
+
+// Loaded only when opened
+const ShareModal = lazy(() => import("./components/ShareModal"));
+const ChallengeModal = lazy(() => import("./components/ChallengeModal"));
+
+const BOOT_MS = 1600; // shortest time the loading screen shows; matches boot-fill in styles.css
 
 const STORAGE_KEY = "runway:workspace";
 
@@ -21,16 +28,19 @@ function loadPersisted() {
   }
 }
 
+const contentsOf = (files) => Object.fromEntries(files.map((f) => [f.name, f.code]));
+
 const persisted = loadPersisted();
+const allChallenges = [...CHALLENGES, ...loadCustomChallenges()];
+
+const testFile = (code) => ({ name: "App.test.tsx", label: "tests", accent: "cobalt", previewTitle: "Tests", previewCopy: "", code });
 
 export default function App() {
   const [isLoaded, setIsLoaded] = useState(false);
-  const [bootStep, setBootStep] = useState(0);
-  const [bootProgress, setBootProgress] = useState(6);
   const [activeFile, setActiveFile] = useState(persisted?.activeFile ?? FILES[0].name);
   const [files, setFiles] = useState(persisted?.files ?? FILES);
   const [fileContents, setFileContents] = useState(
-    () => persisted?.fileContents ?? Object.fromEntries(FILES.map((f) => [f.name, f.code]))
+    () => persisted?.fileContents ?? contentsOf(FILES)
   );
   const [logs, setLogs] = useState([]);
   const [srcdoc, setSrcdoc] = useState("");
@@ -38,15 +48,19 @@ export default function App() {
   const [extraPackages, setExtraPackages] = useState(persisted?.extraPackages ?? []);
   const [projectName, setProjectName] = useState(persisted?.projectName ?? "runway-project");
   const [showChallenges, setShowChallenges] = useState(false);
-  const [challenges, setChallenges] = useState(CHALLENGES);
+  const [challenges, setChallenges] = useState(allChallenges);
   const [activeChallenge, setActiveChallenge] = useState(
-    () => CHALLENGES.find((c) => c.id === persisted?.activeChallengeId) ?? null
+    () => allChallenges.find((c) => c.id === persisted?.activeChallengeId) ?? null
   );
   const [testResults, setTestResults] = useState(persisted?.testResults ?? null);
+  const [jest, setJest] = useState(null); // { running } | { files, ms } | { error }
+  const [streak, setStreak] = useState(loadStreak);
   const [editorKey, setEditorKey] = useState(0);
   const rootRef = useRef(null);
   const rafRef = useRef(null);
-  const pristineRef = useRef(JSON.stringify(fileContents));
+  const buildRef = useRef(0);
+  // Untouched starting files. Anything else counts as work to confirm before clearing.
+  const pristineRef = useRef(JSON.stringify(contentsOf(FILES)));
 
   const addLog = useCallback((message, tone = "system") => {
     setLogs((prev) => [
@@ -78,26 +92,30 @@ export default function App() {
     };
   }, []);
 
-  // Boot sequence
+  // Leave the loading screen once the compiler is ready (or failed to load)
   useEffect(() => {
-    let step = 0;
-    const timer = setInterval(() => {
-      step += 1;
-      setBootStep(step);
-      setBootProgress(Math.min(100, 6 + step * 24));
-      if (step >= BOOT_STEPS.length) {
-        clearInterval(timer);
-        setTimeout(() => {
-          setIsLoaded(true);
-          setTimeout(() => addLog("workspace: IDE shell mounted", "system"), 300);
-          setTimeout(() => addLog("editor: Monaco loaded — App.tsx active", "editor"), 600);
-          setTimeout(() => addLog("bridge: Expo QR ready for scan", "system"), 900);
-          setTimeout(() => addLog("preview: React Native Web renderer online", "preview"), 1200);
-        }, 450);
-      }
-    }, 900);
-    return () => clearInterval(timer);
+    const minimum = new Promise((resolve) => setTimeout(resolve, BOOT_MS));
+    let cancelled = false;
+    Promise.all([minimum, loadCompiler().catch(() => {})]).then(() => {
+      if (cancelled) return;
+      setIsLoaded(true);
+      addLog("workspace: ready", "system");
+    });
+    return () => { cancelled = true; };
   }, [addLog]);
+
+  // Streak reminder: check now and every minute while the page is open
+  useEffect(() => {
+    const check = () => {
+      const updated = remindIfDue();
+      if (updated) setStreak(updated);
+    };
+    check();
+    const timer = setInterval(check, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleSetReminders = useCallback((reminders) => setStreak(updateStreak(() => ({ reminders }))), []);
 
   // Random telemetry
   useEffect(() => {
@@ -111,6 +129,8 @@ export default function App() {
   // Listen for package load/error messages from the preview iframe
   useEffect(() => {
     const handler = (e) => {
+      // Only the preview iframe may use the storage relay, not other windows
+      if (!isFromPreview(e)) return;
       if (e.data?.type === "runway-pkg") {
         if (e.data.status === "loaded") addLog(`packages: loaded ${e.data.name}`, "system");
         if (e.data.status === "error") addLog(`packages: failed to load ${e.data.name} — ${e.data.error}`, "trace");
@@ -179,14 +199,26 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [isLoaded]);
 
-  // Live preview: regenerate srcdoc 600ms after any file change
+  const buildPreview = useCallback(async () => {
+    const build = ++buildRef.current;
+    const started = performance.now();
+    try {
+      const html = await generateSrcdoc(files, fileContents, extraPackages);
+      if (build !== buildRef.current) return null; // a newer edit is already building
+      // The build number makes every document unique, so refreshing unchanged code reloads it
+      setSrcdoc(`${html}<!-- build ${build} -->`);
+      return Math.round(performance.now() - started);
+    } catch (e) {
+      addLog(`preview: could not build — ${e.message}`, "trace");
+      return null;
+    }
+  }, [files, fileContents, extraPackages, addLog]);
+
+  // Live preview: rebuild shortly after any change
   useEffect(() => {
-    if (!isLoaded) return;
-    const t = setTimeout(() => {
-      setSrcdoc(generateSrcdoc(files, fileContents, extraPackages));
-    }, 600);
+    const t = setTimeout(buildPreview, 300);
     return () => clearTimeout(t);
-  }, [files, fileContents, extraPackages, isLoaded]);
+  }, [buildPreview]);
 
   const handleFileChange = useCallback((name, value) => {
     setFileContents((prev) => ({ ...prev, [name]: value }));
@@ -206,6 +238,7 @@ export default function App() {
     const isTs  = ext === "ts" || ext === "tsx";
     const compName = name.split("/").at(-1).replace(/\.(tsx?|jsx?)$/, "");
     const code = isPlaceholder ? ""
+      : isTestFile(name) ? newTestFile(name)
       : isTsx ? `import { View, Text } from "react-native";\n\nexport function ${compName}() {\n  return (\n    <View>\n      <Text>${compName}</Text>\n    </View>\n  );\n}\n`
       : isTs  ? `export function ${compName}() {\n  // TODO\n}\n`
       : `// ${name}\n`;
@@ -216,7 +249,6 @@ export default function App() {
     addLog(`editor: created ${name.replace("/.gitkeep", "/")}`, "editor");
   }, [addLog]);
 
-  // Run button: immediate refresh, no debounce
   const handleAddPackage = useCallback((name) => {
     const pkg = name.trim().toLowerCase();
     if (!pkg) return;
@@ -224,53 +256,95 @@ export default function App() {
     addLog(`packages: added ${pkg}`, "system");
   }, [addLog]);
 
-  const handleStartChallenge = useCallback((challenge) => {
-    const hasUnsavedWork = JSON.stringify(fileContents) !== pristineRef.current;
-    if (hasUnsavedWork) {
-      const ok = window.confirm(
-        activeChallenge
-          ? `Switching to "${challenge.title}" will clear your current workspace, including any unsaved work on "${activeChallenge.title}". Continue?`
-          : `Starting "${challenge.title}" will clear your current workspace. Continue?`
-      );
-      if (!ok) return;
-    }
-
-    const appCode = `import { View, Text, StyleSheet } from "react-native";\n\nexport default function App() {\n  return (\n    <View style={styles.container}>\n      <Text style={styles.text}>Start building...</Text>\n    </View>\n  );\n}\n\nconst styles = StyleSheet.create({\n  container: { flex: 1, backgroundColor: "#0f172a", alignItems: "center", justifyContent: "center" },\n  text: { color: "#94a3b8", fontSize: 16 },\n});\n`;
-
-    const appFile = { name: "App.tsx", label: "new", accent: "aurora", code: appCode, previewTitle: challenge.title, previewCopy: "" };
-
-    setFiles([appFile]);
-    setFileContents({ "App.tsx": appCode });
-    pristineRef.current = JSON.stringify({ "App.tsx": appCode });
-    setActiveFile("App.tsx");
+  // Replaces everything in the editor with the given files
+  const replaceWorkspace = useCallback((newFiles, { name, challenge = null }) => {
+    const contents = contentsOf(newFiles);
+    setFiles(newFiles);
+    setFileContents(contents);
+    pristineRef.current = JSON.stringify(contents);
+    setActiveFile(newFiles[0].name);
+    setExtraPackages([]);
+    setProjectName(name);
     setActiveChallenge(challenge);
     setTestResults(null);
-    setProjectName(challenge.title.toLowerCase().replace(/\s+/g, "-"));
-    setEditorKey((k) => k + 1); // force Monaco to remount + dispose all cached models
+    setJest(null);
+    setEditorKey((k) => k + 1); // remount the editor so it drops the old files
+  }, []);
+
+  const confirmDiscard = useCallback((action) => {
+    if (JSON.stringify(fileContents) === pristineRef.current) return true;
+    return window.confirm(`${action} will clear your current files and packages. This can't be undone. Continue?`);
+  }, [fileContents]);
+
+  const handleStartChallenge = useCallback((challenge) => {
+    if (!confirmDiscard(`Starting "${challenge.title}"`)) return;
+    replaceWorkspace([...BLANK_FILES, testFile(starterTest(challenge.title, challenge.requirements))], { name: challenge.title.toLowerCase().replace(/\s+/g, "-"), challenge });
     setShowChallenges(false);
     addLog(`challenge: started "${challenge.title}" — workspace cleared`, "system");
-  }, [addLog, fileContents, activeChallenge]);
+  }, [confirmDiscard, replaceWorkspace, addLog]);
 
-  const handleRunTests = useCallback(() => {
-    if (!activeChallenge) return;
-    const allCode = stripComments(Object.values(fileContents).join("\n"));
+  const handleBlank = useCallback(() => {
+    if (!confirmDiscard("Starting from an empty slate")) return;
+    replaceWorkspace(BLANK_FILES, { name: "my-app" });
+    addLog("workspace: empty slate", "system");
+  }, [confirmDiscard, replaceWorkspace, addLog]);
+
+  // The challenge's code checks: patterns looked for in the candidate's code
+  const runCodeChecks = useCallback(() => {
+    const code = files.filter((f) => !isTestFile(f.name)).map((f) => fileContents[f.name] ?? "").join("\n");
+    const allCode = stripComments(code);
+    const { testCases } = activeChallenge;
     const results = {};
-    let passCount = 0;
-    for (const tc of activeChallenge.testCases) {
-      const pass = (() => { try { return tc.check(allCode); } catch { return false; } })();
+    for (const tc of testCases) {
+      let pass = false;
+      try { pass = tc.check(allCode); } catch { /* a broken check counts as failed */ }
       results[tc.id] = pass ? "pass" : "fail";
-      if (pass) passCount++;
     }
     setTestResults(results);
-    const score = activeChallenge.testCases
-      .filter((t) => results[t.id] === "pass")
-      .reduce((s, t) => s + t.points, 0);
-    const max = activeChallenge.testCases.reduce((s, t) => s + t.points, 0);
-    addLog(`tests: ${passCount}/${activeChallenge.testCases.length} passed — ${score}/${max} pts`, passCount === activeChallenge.testCases.length ? "preview" : "trace");
-  }, [activeChallenge, fileContents, addLog]);
+
+    const passed = testCases.filter((t) => results[t.id] === "pass");
+    const points = (list) => list.reduce((sum, t) => sum + t.points, 0);
+    addLog(`checks: ${passed.length}/${testCases.length} passed — ${points(passed)}/${points(testCases)} pts`, passed.length === testCases.length ? "preview" : "trace");
+
+    // Best practices are a bonus; the core checks decide whether it's solved
+    const core = testCases.filter((t) => t.group !== "practice");
+    if (core.length > 0 && core.every((t) => results[t.id] === "pass")) {
+      setStreak(recordToday());
+      addLog("streak: challenge solved, today counts", "preview");
+    }
+  }, [activeChallenge, files, fileContents, addLog]);
+
+  const handleRunTests = useCallback(async () => {
+    if (activeChallenge) runCodeChecks();
+    if (!files.some((f) => isTestFile(f.name))) return;
+    setJest({ running: true });
+    let result;
+    try {
+      result = await runJest(files, fileContents, extraPackages);
+    } catch (e) {
+      result = { error: `Couldn't run the tests: ${e.message}` };
+    }
+    if (!result) return; // replaced by a newer run
+    setJest(result);
+    const { pass, fail } = countResults(result);
+    addLog(result.error ?? `jest: ${pass} passed, ${fail} failed`, result.error || fail ? "trace" : "preview");
+  }, [activeChallenge, runCodeChecks, files, fileContents, extraPackages, addLog]);
+
+  const handleAddTestFile = useCallback(() => {
+    const file = testFile(starterTest(activeChallenge?.title ?? "App", activeChallenge?.requirements));
+    setFiles((prev) => [...prev, file]);
+    setFileContents((prev) => ({ ...prev, [file.name]: file.code }));
+    setActiveFile(file.name);
+  }, [activeChallenge]);
 
   const handleAddChallenge = useCallback((challenge) => {
-    setChallenges((prev) => [...prev, challenge]);
+    const added = addCustomChallenge(challenge); // outside the updater, which React may run twice
+    setChallenges((prev) => [...prev, added]);
+  }, []);
+
+  const handleRemoveChallenge = useCallback((id) => {
+    removeCustomChallenge(id);
+    setChallenges((prev) => prev.filter((c) => c.id !== id));
   }, []);
 
   const handleRenameFile = useCallback((oldName, newName) => {
@@ -291,11 +365,12 @@ export default function App() {
     addLog(`packages: removed ${name}`, "trace");
   }, [addLog]);
 
-  const handleRun = useCallback(() => {
-    setSrcdoc(generateSrcdoc(files, fileContents, extraPackages));
+  // Run button, refresh button and Cmd+S: rebuild now, without waiting
+  const handleRun = useCallback(async () => {
     addLog("metro: compiling workspace bundle…", "system");
-    setTimeout(() => addLog("metro: compiled in 184 ms — preview refreshed", "preview"), 400);
-  }, [files, fileContents, extraPackages, addLog]);
+    const ms = await buildPreview();
+    if (ms !== null) addLog(`metro: compiled in ${ms} ms — preview refreshed`, "preview");
+  }, [buildPreview, addLog]);
 
   const handleReset = useCallback(() => {
     const ok = window.confirm("Reset the whole workspace? This clears all files, packages, and challenge progress — it can't be undone.");
@@ -303,19 +378,9 @@ export default function App() {
 
     try { localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable, nothing to clear */ }
 
-    const defaultContents = Object.fromEntries(FILES.map((f) => [f.name, f.code]));
-    setFiles(FILES);
-    setFileContents(defaultContents);
-    pristineRef.current = JSON.stringify(defaultContents);
-    setActiveFile(FILES[0].name);
-    setExtraPackages([]);
-    setProjectName("runway-project");
-    setChallenges(CHALLENGES);
-    setActiveChallenge(null);
-    setTestResults(null);
-    setEditorKey((k) => k + 1); // force Monaco to remount + dispose all cached models
+    replaceWorkspace(FILES, { name: "runway-project" });
     addLog("workspace: reset to defaults", "system");
-  }, [addLog]);
+  }, [replaceWorkspace, addLog]);
 
   const handleAction = useCallback((action) => {
     if (action === "share") { setShowShare(true); return; }
@@ -340,13 +405,15 @@ export default function App() {
   return (
     <div ref={rootRef} className={`root-shell${isLoaded ? " is-loaded" : ""}`}>
       <div className="cursor-spotlight" />
-      <BootOverlay step={bootStep} progress={bootProgress} />
+      <BootOverlay />
+      <Suspense fallback={null}>
       {showChallenges && (
         <ChallengeModal
           challenges={challenges}
           onStart={handleStartChallenge}
           onClose={() => setShowChallenges(false)}
           onAddChallenge={handleAddChallenge}
+          onRemoveChallenge={handleRemoveChallenge}
         />
       )}
       {showShare && (
@@ -358,6 +425,7 @@ export default function App() {
           onRenameProject={setProjectName}
         />
       )}
+      </Suspense>
       <IdeShell
         files={files}
         activeFile={activeFile}
@@ -372,6 +440,7 @@ export default function App() {
         onNewFile={handleNewFile}
         onRun={handleRun}
         onReset={handleReset}
+        onBlank={handleBlank}
         onAction={handleAction}
         onClearLogs={handleClearLogs}
         onSave={handleRun}
@@ -384,7 +453,11 @@ export default function App() {
         testResults={testResults}
         onOpenChallenges={() => setShowChallenges(true)}
         onRunTests={handleRunTests}
+        jest={jest}
+        onAddTestFile={handleAddTestFile}
         editorKey={editorKey}
+        streak={streak}
+        onSetReminders={handleSetReminders}
       />
     </div>
   );

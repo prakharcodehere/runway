@@ -1,12 +1,27 @@
 import { useState, useEffect, useRef } from "react";
+import ConsolePanel, { useConsole } from "./ConsolePanel";
+import TestsPanel from "./TestsPanel";
+import { countResults } from "../utils/jest";
+import { useResizable } from "../utils/useResizable";
 
 const BASE = { latency: 184, bundle: 1.8 };
-const STATIC_TABS = ["Output", "Terminal", "Problems"];
+const TABS = ["Console", "Output", "Terminal", "Problems", "Tests"];
 
-export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResults, onRunTests }) {
-  const tabs = activeChallenge ? [...STATIC_TABS, "Tests"] : STATIC_TABS;
-  const [activeTab, setActiveTab] = useState("Output");
-  const [collapsed, setCollapsed] = useState(false);
+const RESIZE = {
+  storageKey: "runway:panel-height",
+  edge: "top",
+  label: "Resize bottom panel",
+  min: 100,
+  max: () => window.innerHeight - 200, // same as max-height in styles.css
+  collapseBelow: 60,
+  getPanel: (handle) => handle.parentElement,
+};
+
+export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResults, onRunTests, jest, hasTestFile, onAddTestFile }) {
+  const [activeTab, setActiveTab] = useState("Console");
+  const { size: height, collapsed, setCollapsed, dragging, handleProps } = useResizable(RESIZE);
+  const [consoleLines, clearConsole] = useConsole();
+  const consoleErrors = consoleLines.filter((l) => l.level === "error").length;
   const [latency, setLatency] = useState(BASE.latency);
   const contentRef = useRef(null);
 
@@ -18,8 +33,8 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
   }, []);
 
   useEffect(() => {
-    if (!collapsed) contentRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-  }, [logs.length, collapsed]);
+    if (!collapsed && activeTab === "Output") contentRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [logs.length, collapsed, activeTab]);
 
   useEffect(() => {
     if (activeChallenge) { setActiveTab("Tests"); setCollapsed(false); }
@@ -27,15 +42,16 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
 
   const passed = testResults ? Object.values(testResults).filter((s) => s === "pass").length : 0;
   const total = activeChallenge?.testCases?.length ?? 0;
-  const score = testResults && activeChallenge
-    ? activeChallenge.testCases.filter((t) => testResults[t.id] === "pass").reduce((s, t) => s + t.points, 0)
-    : 0;
-  const maxScore = activeChallenge?.testCases?.reduce((s, t) => s + t.points, 0) ?? 0;
+  const jestFailed = countResults(jest).fail;
 
   return (
-    <div className={`ide-bottom${collapsed ? " is-collapsed" : ""}`}>
+    <div
+      className={`ide-bottom${collapsed ? " is-collapsed" : ""}${dragging ? " is-dragging" : ""}`}
+      style={collapsed || !height ? undefined : { height }}
+    >
+      <div className="bottom-resize" {...handleProps} />
       <div className="bottom-tabs">
-        {tabs.map((tab) => (
+        {TABS.map((tab) => (
           <button
             key={tab}
             type="button"
@@ -43,12 +59,15 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
             onClick={() => { setActiveTab(tab); if (collapsed) setCollapsed(false); }}
           >
             {tab}
+            {tab === "Console" && consoleLines.length > 0 && (
+              <span className={`bottom-tab-count${consoleErrors ? " tab-count-error" : ""}`}>{consoleErrors || consoleLines.length}</span>
+            )}
             {tab === "Output" && logs.length > 0 && (
               <span className="bottom-tab-count">{logs.length}</span>
             )}
             {tab === "Tests" && total > 0 && testResults && (
-              <span className={`bottom-tab-count${passed === total ? " tab-count-pass" : ""}`}>
-                {passed}/{total}
+              <span className={`bottom-tab-count${jestFailed ? " tab-count-error" : passed === total ? " tab-count-pass" : ""}`}>
+                {jestFailed ? `${jestFailed} failed` : `${passed}/${total}`}
               </span>
             )}
           </button>
@@ -57,19 +76,19 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
         <div className="bottom-spacer" />
 
         {!collapsed && activeTab === "Tests" && (
-          <button type="button" className="bottom-action-btn test-run-btn" onClick={onRunTests}>
+          <button type="button" className="bottom-action-btn test-run-btn" onClick={onRunTests} disabled={jest?.running}>
             ▶ Run Tests
           </button>
         )}
 
         {!collapsed && activeTab !== "Tests" && (
           <>
-            <div className="bottom-metrics">
+            {activeTab !== "Console" && <div className="bottom-metrics">
               <span className="metric-chip"><span className="metric-dot" />{latency}ms</span>
               <span className="metric-chip">{BASE.bundle.toFixed(1)} MB</span>
               <span className="metric-chip" style={{ color: "var(--cyan)" }}>stable</span>
-            </div>
-            <button type="button" className="bottom-action-btn" onClick={onClearLogs}>Clear</button>
+            </div>}
+            <button type="button" className="bottom-action-btn" onClick={activeTab === "Console" ? clearConsole : onClearLogs}>Clear</button>
           </>
         )}
 
@@ -79,6 +98,8 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
       </div>
 
       <div className="bottom-content-wrap">
+        {activeTab === "Console" && <ConsolePanel lines={consoleLines} />}
+
         {activeTab === "Output" && (
           <div className="bottom-content" ref={contentRef}>
             {logs.length === 0 ? (
@@ -118,34 +139,8 @@ export default function IdeBottom({ logs, onClearLogs, activeChallenge, testResu
           </div>
         )}
 
-        {activeTab === "Tests" && activeChallenge && (
-          <div className="bottom-content test-panel" ref={contentRef}>
-            {!testResults ? (
-              <span className="bottom-empty">Press "Run Tests" to evaluate your code.</span>
-            ) : (
-              <>
-                <div className="test-score-bar">
-                  <span className="test-score-label">Score</span>
-                  <span className="test-score-val">{score} / {maxScore} pts</span>
-                  <div className="test-score-track">
-                    <div className="test-score-fill" style={{ width: maxScore ? `${(score / maxScore) * 100}%` : "0%" }} />
-                  </div>
-                </div>
-                {activeChallenge.testCases.map((tc) => {
-                  const status = testResults[tc.id] ?? "idle";
-                  return (
-                    <div key={tc.id} className={`test-case-row test-${status}`}>
-                      <span className="test-case-icon">
-                        {status === "pass" ? "✓" : status === "fail" ? "✕" : "○"}
-                      </span>
-                      <span className="test-case-label">{tc.label}</span>
-                      <span className="test-case-pts">{tc.points}pts</span>
-                    </div>
-                  );
-                })}
-              </>
-            )}
-          </div>
+        {activeTab === "Tests" && (
+          <TestsPanel challenge={activeChallenge} testResults={testResults} jest={jest} hasTestFile={hasTestFile} onAddTestFile={onAddTestFile} />
         )}
       </div>
     </div>

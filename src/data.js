@@ -215,25 +215,6 @@ export function useSessionSignal() {
   },
 ];
 
-export const BOOT_STEPS = [
-  {
-    label: "Pre-flight checks",
-    copy: "Loading editor, signals, and workspace instruments.",
-  },
-  {
-    label: "Engines spooling up",
-    copy: "Warming the React Native Web preview runtime.",
-  },
-  {
-    label: "Taxiing to runway",
-    copy: "Establishing Expo device bridge for phone handoff.",
-  },
-  {
-    label: "Cleared for takeoff",
-    copy: "Runway is live — your mobile IDE is ready.",
-  },
-];
-
 export const LOG_TEMPLATES = [
   "metro: compiled workspace bundle in 184 ms",
   "preview: react-native-web surface refreshed",
@@ -244,7 +225,44 @@ export const LOG_TEMPLATES = [
 ];
 
 export const PREVIEW_PRESETS = [
-  { id: "mini", label: "Mini", className: "device-mini" },
-  { id: "pro", label: "Pro", className: "device-pro" },
-  { id: "fold", label: "Fold", className: "device-fold" },
+  // w/h/r: body size and corner radius in logical px, scaled to fit the pane
+  // fold: "x" opens sideways like a book, "y" opens upwards like a flip phone
+  // cover: body size when closed, with the app running on the outer screen
+  { id: "mini", label: "Mini", w: 322, h: 664, r: 50 },
+  { id: "pro", label: "Pro", w: 350, h: 740, r: 56 },
+  { id: "pixel", label: "Pixel", w: 342, h: 740, r: 42 },
+  { id: "flip", label: "Flip", w: 316, h: 740, r: 40, fold: "y", cover: { w: 316, h: 370 } },
+  { id: "fold", label: "Fold", w: 540, h: 620, r: 34, fold: "x", cover: { w: 270, h: 620 } },
+  { id: "tablet", label: "Tablet", w: 620, h: 840, r: 36 },
+];
+
+// The empty slate: one screen with a few basic styles to build on
+export const BLANK_FILES = [
+  {
+    name: "App.tsx",
+    label: "entry",
+    accent: "aurora",
+    previewTitle: "Blank app",
+    previewCopy: "",
+    code: `import { SafeAreaView, StyleSheet, Text, View } from "react-native";
+
+export default function App() {
+  return (
+    <SafeAreaView style={styles.container}>
+      <View style={styles.content}>
+        <Text style={styles.title}>New app</Text>
+        <Text style={styles.text}>Start building in App.tsx</Text>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: "#0f172a" },
+  content: { flex: 1, padding: 20, gap: 8 },
+  title: { color: "#f1f5f9", fontSize: 24, fontWeight: "700" },
+  text: { color: "#94a3b8", fontSize: 16 },
+});
+`,
+  },
 ];

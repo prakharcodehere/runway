@@ -9,12 +9,14 @@
     "preview": "vite preview"
   },
   "devDependencies": {
+    "@types/react": "^18.3.33",
     "@vitejs/plugin-react": "^6.0.2",
     "vite": "^8.0.13"
   },
   "dependencies": {
     "@babel/standalone": "^7.29.4",
     "@monaco-editor/react": "^4.7.0",
+    "@typescript/ata": "^0.9.8",
     "@vercel/analytics": "^2.0.1",
     "jszip": "^3.10.1",
     "react": "^19.2.6",

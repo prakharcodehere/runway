@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
-import JSZip from "jszip";
 
 async function buildZip(files, fileContents, projectName) {
+  const { default: JSZip } = await import("jszip"); // only needed when exporting
   const zip = new JSZip();
   for (const file of files) {
     const content = fileContents[file.name] ?? file.code ?? "";
@@ -12,16 +12,25 @@ async function buildZip(files, fileContents, projectName) {
     name: projectName,
     version: "1.0.0",
     main: "node_modules/expo/AppEntry.js",
-    scripts: { start: "expo start", android: "expo run:android", ios: "expo run:ios", web: "expo start --web" },
+    scripts: { start: "expo start", android: "expo run:android", ios: "expo run:ios", web: "expo start --web", test: "jest" },
+    jest: { preset: "jest-expo", setupFilesAfterEnv: ["@testing-library/react-native/extend-expect"] },
     dependencies: {
       "expo": "~51.0.0",
       "expo-status-bar": "~1.12.1",
       "react": "18.2.0",
       "react-native": "0.74.5",
     },
-    devDependencies: { "@babel/core": "^7.24.0" },
+    devDependencies: {
+      "@babel/core": "^7.24.0",
+      "@testing-library/react-native": "^12.9.0",
+      "@types/jest": "^29.5.12",
+      "jest": "^29.2.1",
+      "jest-expo": "~51.0.4",
+      "react-test-renderer": "18.2.0",
+    },
     private: true,
   }, null, 2));
+  zip.file("babel.config.js", `module.exports = { presets: ["babel-preset-expo"] };\n`);
   return zip.generateAsync({ type: "blob" });
 }
 
